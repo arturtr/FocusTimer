@@ -67,6 +67,10 @@ namespace Ft
     // TODO: should be defined in tests
     public class DummyIdleMonitorProvider : Ft.Provider, Ft.IdleMonitorProvider
     {
+        private uint32 next_id = 1;
+        private GLib.HashTable<uint, int64?> timeouts = new GLib.HashTable<uint, int64?> (
+                GLib.direct_hash, GLib.direct_equal);
+
         public bool can_ignore_inhibitors {
             get {
                 return false;
@@ -101,13 +105,15 @@ namespace Ft
                                       bool  ignore_inhibitors,
                                       int64 monotonic_time) throws GLib.Error
         {
-            return 1;
+            var id = this.next_id++;
+            this.timeouts.insert (id, timeout);
+            return id;
         }
 
         public uint32 reset_idle_watch (uint32 id,
                                         int64 monotonic_time) throws GLib.Error
         {
-            return 1;
+            return id;
         }
 
         public void add_active_watch () throws GLib.Error
@@ -116,6 +122,18 @@ namespace Ft
 
         public void remove_idle_watch (uint32 id) throws GLib.Error
         {
+            this.timeouts.remove (id);
+        }
+
+        public void simulate_idle (int64 timeout)
+        {
+            // Callbacks can remove their own watches.
+            foreach (var id in this.timeouts.get_keys ()) {
+                var interval = this.timeouts.lookup (id);
+                if (interval != null && interval == timeout) {
+                    this.became_idle (id);
+                }
+            }
         }
 
         public void remove_active_watch () throws GLib.Error
@@ -361,7 +379,7 @@ namespace Ft
 
             if (this.provider == null)
             {
-                watch.invalid = true;
+                this.watches.remove (id);
                 return;
             }
 

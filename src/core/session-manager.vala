@@ -193,6 +193,8 @@ namespace Ft
         private uint                    expiry_timeout_id = 0;
         private uint                    reschedule_idle_id = 0;
         private uint                    active_watch_id = 0;
+        private uint                    pomodoro_idle_id = 0;
+        private uint                    session_idle_id = 0;
         private uint                    session_changed_idle_id = 0;
         private bool                    saving = false;
         private bool                    save_dirty = false;
@@ -417,7 +419,7 @@ namespace Ft
             this._scheduler.session_template = Ft.SessionTemplate.with_defaults ();
         }
 
-        private void update_timer_state (int64 timestamp)
+        private void update_timer_state (int64 timestamp, bool idle_reset)
         {
             if (this.resolving_timer_state != 0) {
                 return;
@@ -431,7 +433,8 @@ namespace Ft
                 this._timer.set_state_full (state, timestamp);
             }
             else {
-                this._timer.reset (0, null, timestamp);
+                var duration = idle_reset ? this._scheduler.session_template.pomodoro_duration : 0;
+                this._timer.reset (duration, null, timestamp);
             }
         }
 
@@ -624,7 +627,8 @@ namespace Ft
          */
         private void set_current_time_block_full (Ft.Session?   session,
                                                   Ft.TimeBlock? time_block,
-                                                  int64         timestamp = Ft.Timestamp.UNDEFINED)
+                                                  int64         timestamp = Ft.Timestamp.UNDEFINED,
+                                                  int64         idle_since = Ft.Timestamp.UNDEFINED)
         {
             if (session == this._current_session && time_block == this._current_time_block) {
                 // XXX: Handle `gap`?
@@ -641,6 +645,7 @@ namespace Ft
             var previous_time_block = this._current_time_block;
             var previous_gap        = this._current_gap;
             var previous_state      = this._current_state;
+            var idle_reset          = Ft.Timestamp.is_defined (idle_since);
             var state               = time_block != null ? time_block.state : Ft.State.STOPPED;
             var gap                 = time_block?.get_last_gap ();
 
@@ -662,8 +667,22 @@ namespace Ft
                     this.mark_gap_end (previous_gap, timestamp);
                 }
 
-                if (previous_time_block.get_status () == Ft.TimeBlockStatus.IN_PROGRESS) {
-                    this.mark_time_block_end (previous_time_block, timestamp);
+                if (idle_reset && previous_state == Ft.State.POMODORO &&
+                    (!this._timer.is_finished () || this._timer.state.finished_time > idle_since))
+                {
+                    this.interrupt_time_block (previous_time_block, this._timer.is_started ()
+                            ? idle_since : previous_time_block.start_time);
+                }
+                else if (idle_reset && previous_state.is_break () &&
+                         previous_time_block.start_time > idle_since)
+                {
+                    // A long break started while away must not end the session early.
+                    this.interrupt_time_block (previous_time_block, timestamp);
+                }
+                else if (previous_time_block.get_status () == Ft.TimeBlockStatus.IN_PROGRESS) {
+                    var end_time = idle_reset && this._timer.is_finished ()
+                            ? this._timer.state.finished_time : timestamp;
+                    this.mark_time_block_end (previous_time_block, end_time);
                 }
 
                 if (this.current_time_block_entered) {
@@ -764,8 +783,10 @@ namespace Ft
                     GLib.debug ("The time-block was changed during `enter-time-block` emission.");
                     return;
                 }
+            }
 
-                this.update_timer_state (timestamp);
+            if (time_block != previous_time_block || idle_reset) {
+                this.update_timer_state (timestamp, idle_reset);
             }
 
             this.reschedule_if_queued ();
@@ -773,12 +794,7 @@ namespace Ft
             this.advanced (session, time_block,
                            previous_session, previous_time_block);
 
-            if (this._current_time_block != null) {
-                this.enable_idle_monitor ();
-            }
-            else {
-                this.disable_idle_monitor ();
-            }
+            this.update_idle_watches ();
 
             this.thaw_current_session_changed ();
         }
@@ -2370,6 +2386,9 @@ namespace Ft
         private void on_scheduler_notify_session_template ()
         {
             this.update_has_uniform_breaks ();
+            if (this._current_time_block == null && this._timer.duration > 0) {
+                this._timer.duration = this._scheduler.session_template.pomodoro_duration;
+            }
             this.queue_reschedule ();
         }
 
@@ -2491,9 +2510,114 @@ namespace Ft
                     this.bump_expiry_time ();
                     break;
 
+                case "reset-pomodoro-after-idle":
+                case "reset-session-after-idle":
+                    this.update_idle_watches (key);
+                    break;
+
                 case "pomodoro-advancement-mode":
                 case "break-advancement-mode":
                     break;
+            }
+        }
+
+        private void interrupt_time_block (Ft.TimeBlock block, int64 timestamp)
+        {
+            var gap = block.get_last_gap ();
+            var end_time = int64.max (block.start_time, timestamp);
+            if (gap != null) {
+                end_time = int64.max (end_time, gap.end_time);
+            }
+
+            // An idle reset must bypass the completion threshold used for manual stops.
+            block.freeze_changed ();
+            block.end_time = end_time;
+            block.set_status (Ft.TimeBlockStatus.UNCOMPLETED);
+            this._scheduler.ensure_time_block_meta (block);
+            block.thaw_changed ();
+        }
+
+        private void on_idle_reset (int64 timeout, bool reset_session)
+        {
+            var session = this._current_session;
+            if (session == null || session.is_scheduled ()) {
+                return;
+            }
+
+            var timestamp = this.get_current_time ();
+            var idle_since = timestamp - timeout;
+
+            // After a long break the pending Pomodoro belongs to the next session.
+            var block = this.is_waiting_for_activity ()
+                    ? this.previous_time_block : this._current_time_block;
+            if (block != null && block.state.is_break ()) {
+                block = block.session?.get_previous_time_block (block);
+            }
+
+            if (block != null && block.state == Ft.State.POMODORO &&
+                block != this._current_time_block && block.end_time > idle_since)
+            {
+                // The countdown reached zero while the user was away.
+                this.freeze_current_session_changed ();
+                this.interrupt_time_block (block, idle_since);
+            }
+            else if (!reset_session && (block == null || block != this._current_time_block ||
+                                        block.state != Ft.State.POMODORO))
+            {
+                return;
+            }
+
+            Ft.Context.set_event_source ("session-manager.idle-reset");
+            var next_session = reset_session ? this.initialize_next_session (timestamp) : session;
+            this.set_current_time_block_full (next_session, null, timestamp, idle_since);
+        }
+
+        private static uint watch_inactivity (Ft.SessionManager manager,
+                                              int64             timeout,
+                                              bool              reset_session)
+        {
+            // IdleMonitor owns the callback for the lifetime of the watch.
+            var reference = GLib.WeakRef (manager);
+
+            // A remote start need not generate input. Exclude idle time before it.
+            return manager.idle_monitor.add_idle_watch (timeout, true, () => {
+                var target = reference.get () as Ft.SessionManager;
+                if (target != null) {
+                    target.on_idle_reset (timeout, reset_session);
+                }
+            }, GLib.get_monotonic_time ());
+        }
+
+        private void update_idle_watches (string? changed_key = null)
+        {
+            var pomodoro_timeout = this.settings.get_uint ("reset-pomodoro-after-idle")
+                    * Ft.Interval.SECOND;
+            var session_timeout = this.settings.get_uint ("reset-session-after-idle")
+                    * Ft.Interval.SECOND;
+            var watch_session = session_timeout > 0 && this._current_session != null &&
+                                !this._current_session.is_scheduled ();
+            var watch_pomodoro = pomodoro_timeout > 0 && this._current_time_block != null &&
+                                 (!watch_session || pomodoro_timeout < session_timeout);
+
+            if (this._current_time_block == null && !watch_session) {
+                this.disable_idle_monitor ();
+                return;
+            }
+
+            this.enable_idle_monitor ();
+            if (!watch_pomodoro || changed_key == "reset-pomodoro-after-idle") {
+                this.remove_idle_watch (ref this.pomodoro_idle_id);
+            }
+            if (!watch_session || changed_key == "reset-session-after-idle") {
+                this.remove_idle_watch (ref this.session_idle_id);
+            }
+
+            // Keep the session watch anchored to the same last input across a Pomodoro reset.
+            if (watch_pomodoro && this.pomodoro_idle_id == 0) {
+                this.pomodoro_idle_id = watch_inactivity (this, pomodoro_timeout, false);
+            }
+            if (watch_session && this.session_idle_id == 0) {
+                this.session_idle_id = watch_inactivity (this, session_timeout, true);
             }
         }
 
@@ -2504,12 +2628,19 @@ namespace Ft
             }
         }
 
+        private void remove_idle_watch (ref uint id)
+        {
+            if (id != 0) {
+                this.idle_monitor.remove_watch (id);
+                id = 0;
+            }
+        }
+
         private void disable_idle_monitor ()
         {
-            if (this.active_watch_id != 0) {
-                this.idle_monitor.remove_watch (this.active_watch_id);
-                this.active_watch_id = 0;
-            }
+            this.remove_idle_watch (ref this.pomodoro_idle_id);
+            this.remove_idle_watch (ref this.session_idle_id);
+            this.remove_idle_watch (ref this.active_watch_id);
 
             this.idle_monitor = null;
         }
