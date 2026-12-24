@@ -108,21 +108,9 @@
                     <property name="title" translatable="yes">Confirm Starting a Pomodoro</property>
                   </object>
                 </child>
-              </object>
-            </child>
-            <child>
-              <object class="AdwPreferencesGroup" id="inactivity_group">
-                <property name="title" translatable="yes">Inactivity</property>
-                <property name="description" translatable="yes">After a reset, the timer waits for you to start a Pomodoro.</property>
                 <child>
-                  <object class="AdwComboRow" id="reset_pomodoro_after_idle_comborow">
-                    <property name="title" translatable="yes">Reset Pomodoro After</property>
-                  </object>
-                </child>
-                <child>
-                  <object class="AdwComboRow" id="reset_session_after_idle_comborow">
-                    <property name="title" translatable="yes">Reset Session After</property>
-                    <property name="subtitle" translatable="yes">Start over from the first cycle</property>
+                  <object class="AdwSwitchRow" id="reset_after_inactivity_switchrow">
+                    <property name="title" translatable="yes">Reset After Inactivity</property>
                   </object>
                 </child>
               </object>

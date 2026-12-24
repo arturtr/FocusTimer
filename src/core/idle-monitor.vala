@@ -9,6 +9,14 @@
 namespace Ft
 {
     public delegate void Callback ();
+    public delegate void IdleCallback (int64 idle_time);
+
+
+    // Some desktops expose input inactivity even when idle notifications are inhibited.
+    public interface InputIdleProvider : Ft.IdleMonitorProvider
+    {
+        public abstract int64 get_idle_time () throws GLib.Error;
+    }
 
 
     public interface IdleMonitorProvider : Ft.Provider
@@ -65,15 +73,18 @@ namespace Ft
 
 
     // TODO: should be defined in tests
-    public class DummyIdleMonitorProvider : Ft.Provider, Ft.IdleMonitorProvider
+    public class DummyIdleMonitorProvider : Ft.Provider, Ft.IdleMonitorProvider, Ft.InputIdleProvider
     {
         private uint32 next_id = 1;
         private GLib.HashTable<uint, int64?> timeouts = new GLib.HashTable<uint, int64?> (
                 GLib.direct_hash, GLib.direct_equal);
 
+        public bool inhibited = false;
+        public int64 idle_time = 0;
+
         public bool can_ignore_inhibitors {
             get {
-                return false;
+                return !this.inhibited;
             }
         }
 
@@ -98,7 +109,7 @@ namespace Ft
 
         public int64 get_idle_time () throws GLib.Error
         {
-            return 0;
+            return this.idle_time;
         }
 
         public uint32 add_idle_watch (int64 timeout,
@@ -155,16 +166,73 @@ namespace Ft
             public int64                           timeout = 0;
             public int64                           reference_time = Ft.Timestamp.UNDEFINED;
             public bool                            ignore_inhibitors = false;
-            public Ft.Callback?                    idle_callback = null;
+            public Ft.IdleCallback?                idle_callback = null;
             public Ft.Callback?                    active_callback = null;
-            public unowned Ft.IdleMonitorProvider? provider = null;
+            public Ft.InputIdleProvider?           input_provider = null;
             public bool                            invalid = false;
+            public uint                            check_id = 0;
+            public int64                           last_fired = Ft.Timestamp.UNDEFINED;
+
+            public void start (Ft.IdleMonitorProvider provider) throws GLib.Error
+            {
+                this.cancel_check ();
+                if (this.ignore_inhibitors && !provider.can_ignore_inhibitors && provider is Ft.InputIdleProvider) {
+                    this.input_provider = (Ft.InputIdleProvider) provider;
+                    var elapsed = GLib.get_monotonic_time () - this.reference_time;
+                    this.schedule_check (this.timeout - elapsed);
+                    return;
+                }
+
+                this.external_id = provider.add_idle_watch (this.timeout,
+                                                            this.ignore_inhibitors && provider.can_ignore_inhibitors,
+                                                            this.reference_time);
+            }
+
+            public void cancel_check ()
+            {
+                this.input_provider = null;
+                if (this.check_id != 0) {
+                    GLib.Source.remove (this.check_id);
+                    this.check_id = 0;
+                }
+            }
+
+            private void schedule_check (int64 delay)
+            {
+                var milliseconds = uint.max (1, Ft.Timestamp.to_milliseconds_uint (delay));
+                this.check_id = GLib.Timeout.add (milliseconds, this.check_input_idle);
+            }
+
+            private bool check_input_idle ()
+            {
+                this.check_id = 0;
+                int64 idle_time;
+                try {
+                    idle_time = this.input_provider.get_idle_time ();
+                }
+                catch (GLib.Error error) {
+                    GLib.debug ("Unable to read input idle time: %s", error.message);
+                    this.schedule_check (Ft.Interval.SECOND);
+                    return GLib.Source.REMOVE;
+                }
+
+                // Check again at the earliest possible deadline, including after new input.
+                var now = GLib.get_monotonic_time ();
+                var last_input = int64.max (now - idle_time, this.reference_time);
+                var remaining = this.timeout - (now - last_input);
+                this.schedule_check (remaining > 0 ? remaining : this.timeout);
+                if (remaining <= 0 && (Ft.Timestamp.is_undefined (this.last_fired) || last_input > this.last_fired)) {
+                    this.last_fired = now;
+                    this.idle_callback (now - last_input);
+                }
+                return GLib.Source.REMOVE;
+            }
 
             ~Watch ()
             {
+                this.cancel_check ();
                 this.idle_callback = null;
                 this.active_callback = null;
-                this.provider = null;
             }
         }
 
@@ -179,7 +247,7 @@ namespace Ft
                 });
 
             if (watch != null && !watch.invalid) {
-                watch.idle_callback ();
+                watch.idle_callback (watch.timeout);
             }
         }
 
@@ -199,7 +267,7 @@ namespace Ft
                         watches_to_trigger += watch;
                     }
 
-                    if (watch.idle_callback != null) {
+                    if (watch.idle_callback != null && watch.external_id != 0) {
                         try {
                             // Let the provider decide whether internally it needs a reset.
                             watch.external_id = this.provider.reset_idle_watch (watch.external_id, monotonic_time);
@@ -249,10 +317,7 @@ namespace Ft
                     if (watch.idle_callback != null && watch.external_id == 0)
                     {
                         try {
-                            watch.external_id = provider.add_idle_watch (
-                                    watch.timeout,
-                                    watch.ignore_inhibitors && provider.can_ignore_inhibitors,
-                                    watch.reference_time);
+                            watch.start (provider);
                         }
                         catch (GLib.Error error) {
                             GLib.warning ("Error while adding idle watch: %s", error.message);
@@ -278,8 +343,11 @@ namespace Ft
 
             this.watches.@foreach (
                 (id, watch) => {
+                    watch.cancel_check ();
                     try {
-                        provider.remove_idle_watch (watch.external_id);
+                        if (watch.external_id != 0) {
+                            provider.remove_idle_watch (watch.external_id);
+                        }
                     }
                     catch (GLib.Error error) {
                         GLib.warning ("Error while removing idle watch: %s", error.message);
@@ -295,10 +363,10 @@ namespace Ft
          * `reference_time` specifies whether idle-time should be detected from this point of time,
          * otherwise the callback will be called counting from the time of users last activity.
          */
-        public uint add_idle_watch (int64             timeout,
-                                    bool              ignore_inhibitors,
-                                    owned Ft.Callback callback,
-                                    int64             monotonic_time = Ft.Timestamp.UNDEFINED)
+        public uint add_idle_watch (int64                 timeout,
+                                    bool                  ignore_inhibitors,
+                                    owned Ft.IdleCallback callback,
+                                    int64                 monotonic_time = Ft.Timestamp.UNDEFINED)
         {
             if (timeout == 0) {
                 return 0;
@@ -313,15 +381,11 @@ namespace Ft
             watch.ignore_inhibitors = ignore_inhibitors;
             watch.idle_callback = (owned) callback;
             watch.reference_time = monotonic_time;
-            watch.provider = this.provider;
 
             if (this.provider != null && this.provider.enabled)
             {
                 try {
-                    watch.external_id = this.provider.add_idle_watch (
-                            timeout,
-                            ignore_inhibitors && this.provider.can_ignore_inhibitors,
-                            monotonic_time);
+                    watch.start (this.provider);
                 }
                 catch (GLib.Error error) {
                     GLib.warning ("Unable to add an idle watch: %s", error.message);
@@ -349,7 +413,6 @@ namespace Ft
             watch.id = watch_id;
             watch.active_callback = (owned) callback;
             watch.reference_time = monotonic_time;
-            watch.provider = this.provider;
 
             if (this.provider != null && this.provider.enabled)
             {

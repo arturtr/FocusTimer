@@ -50,17 +50,10 @@
       <default>true</default>
       <summary>Pause Pomodoro when screen is locked</summary>
     </key>
-    <key name="reset-pomodoro-after-idle" type="u">
-      <default>0</default>
-      <range min="0" max="86400"/>
-      <summary>Reset Pomodoro after inactivity</summary>
-      <description>Idle seconds before discarding the current Pomodoro. Zero disables the reset.</description>
-    </key>
-    <key name="reset-session-after-idle" type="u">
-      <default>0</default>
-      <range min="0" max="86400"/>
-      <summary>Reset session after inactivity</summary>
-      <description>Idle seconds before resetting all cycles. Zero disables the reset.</description>
+    <key name="reset-after-inactivity" type="b">
+      <default>false</default>
+      <summary>Reset after inactivity</summary>
+      <description>Reset the Pomodoro after a short break’s worth of inactivity and the session after a long one.</description>
     </key>
     <key name="expiry-timeout" type="u">
       <default>3600</default>

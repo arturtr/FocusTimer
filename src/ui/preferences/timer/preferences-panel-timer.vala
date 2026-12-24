@@ -11,23 +11,6 @@ namespace Ft
     {
         private const uint MIN_TOAST_TIMEOUT = 3;
         private const uint MAX_TOAST_TIMEOUT = 30;
-        private const uint[] IDLE_DELAYS = { 0U, 60U, 120U, 300U, 600U, 900U, 1200U, 1800U, 3600U };
-
-        private class IdleDelay : GLib.Object
-        {
-            public uint seconds { get; construct; }
-            public string label { get; construct; }
-
-            public IdleDelay (uint seconds)
-            {
-                var label = seconds == 0 ? _("Never") : Ft.format_time (seconds);
-                if (seconds > 3600 && seconds % 60 != 0) {
-                    // format_time omits seconds when displaying hours.
-                    label += " " + Ft.format_time (seconds % 60);
-                }
-                GLib.Object (seconds: seconds, label: label);
-            }
-        }
 
         [GtkChild]
         private unowned Adw.PreferencesPage page;
@@ -52,11 +35,7 @@ namespace Ft
         [GtkChild]
         private unowned Adw.SwitchRow confirm_starting_pomodoro_switchrow;
         [GtkChild]
-        private unowned Adw.PreferencesGroup inactivity_group;
-        [GtkChild]
-        private unowned Adw.ComboRow reset_pomodoro_after_idle_comborow;
-        [GtkChild]
-        private unowned Adw.ComboRow reset_session_after_idle_comborow;
+        private unowned Adw.SwitchRow reset_after_inactivity_switchrow;
 
         private GLib.Settings?  settings;
         private ulong           settings_changed_id = 0;
@@ -97,11 +76,10 @@ namespace Ft
                                  this.confirm_starting_pomodoro_switchrow,
                                  "active",
                                  GLib.SettingsBindFlags.DEFAULT);
-            this.bind_idle_delay ("reset-pomodoro-after-idle",
-                                  this.reset_pomodoro_after_idle_comborow);
-            this.bind_idle_delay ("reset-session-after-idle",
-                                  this.reset_session_after_idle_comborow);
-            this.update_idle_delay_subtitle ();
+            this.settings.bind ("reset-after-inactivity",
+                                 this.reset_after_inactivity_switchrow,
+                                 "active",
+                                 GLib.SettingsBindFlags.DEFAULT);
 
             this.pomodoro_duration_adjustment.value_changed.connect (this.update_stats_labels);
             this.short_break_duration_adjustment.value_changed.connect (this.update_stats_labels);
@@ -115,7 +93,7 @@ namespace Ft
                                              "visible",
                                              GLib.BindingFlags.SYNC_CREATE);
             this.idle_monitor.bind_property ("enabled",
-                                             this.inactivity_group,
+                                             this.reset_after_inactivity_switchrow,
                                              "visible",
                                              GLib.BindingFlags.SYNC_CREATE);
 
@@ -129,75 +107,6 @@ namespace Ft
 
             this.update_long_break_row_sensitivity ();
             this.update_stats_labels ();
-        }
-
-        private void update_idle_delay_subtitle ()
-        {
-            var pomodoro = this.settings.get_uint ("reset-pomodoro-after-idle");
-            var session = this.settings.get_uint ("reset-session-after-idle");
-
-            this.reset_pomodoro_after_idle_comborow.subtitle = session > 0 && session <= pomodoro
-                    ? _("The session reset takes priority")
-                    : _("Keep completed cycles");
-        }
-
-        private void bind_idle_delay (string       key,
-                                      Adw.ComboRow row)
-        {
-            var choices = new GLib.ListStore (typeof (IdleDelay));
-
-            foreach (var seconds in IDLE_DELAYS) {
-                choices.append (new IdleDelay (seconds));
-            }
-
-            row.expression = new Gtk.PropertyExpression (typeof (IdleDelay), null, "label");
-            row.model = choices;
-            this.settings.bind_with_mapping (key, row, "selected",
-                                             GLib.SettingsBindFlags.DEFAULT,
-                                             idle_delay_get_mapping,
-                                             idle_delay_set_mapping,
-                                             row, null);
-        }
-
-        private static bool idle_delay_get_mapping (GLib.Value   value,
-                                                    GLib.Variant variant,
-                                                    void*        user_data)
-        {
-            var row = (Adw.ComboRow) user_data;
-            var choices = (GLib.ListStore) row.model;
-            var seconds = variant.get_uint32 ();
-            var index = 0U;
-
-            while (index < choices.get_n_items ())
-            {
-                var delay = (IdleDelay) choices.get_item (index);
-
-                if (delay.seconds == seconds) {
-                    value.set_uint (index);
-                    return true;
-                }
-
-                if (delay.seconds > seconds) {
-                    break;
-                }
-
-                index++;
-            }
-
-            // Display custom delays set outside the preferences window.
-            choices.insert (index, new IdleDelay (seconds));
-            value.set_uint (index);
-            return true;
-        }
-
-        private static GLib.Variant idle_delay_set_mapping (GLib.Value       value,
-                                                           GLib.VariantType expected_type,
-                                                           void*            user_data)
-        {
-            var row = (Adw.ComboRow) user_data;
-            var delay = row.model?.get_item (value.get_uint ()) as IdleDelay;
-
-            return new GLib.Variant.uint32 (delay != null ? delay.seconds : 0U);
         }
 
         private void update_long_break_row_sensitivity ()
@@ -215,6 +124,13 @@ namespace Ft
             session_template.long_break_duration = Ft.Timestamp.from_seconds_uint (
                     (uint) Math.round (this.long_break_duration_adjustment.value));
             session_template.cycles = (uint) Math.round (this.cycles_adjustment.value);
+
+            var short_break = Ft.Timestamp.to_seconds_uint (session_template.short_break_duration);
+            var long_break = Ft.Timestamp.to_seconds_uint (session_template.get_duration (Ft.State.LONG_BREAK));
+            this.reset_after_inactivity_switchrow.subtitle = long_break <= short_break
+                    ? _("Reset the session after %s away").printf (Ft.format_time (long_break))
+                    : _("Reset the Pomodoro after %1$s away and the session after %2$s").printf (
+                            Ft.format_time (short_break), Ft.format_time (long_break));
 
             var total_duration = Ft.Timestamp.to_seconds_uint (session_template.calculate_total_duration ());
             var break_percentage = (uint) Math.round (session_template.calculate_break_percentage ());
@@ -309,11 +225,6 @@ namespace Ft
 
             switch (key)
             {
-                case "reset-pomodoro-after-idle":
-                case "reset-session-after-idle":
-                    this.update_idle_delay_subtitle ();
-                    return;
-
                 case "pomodoro-duration":
                     changed_state = Ft.State.POMODORO;
                     break;
