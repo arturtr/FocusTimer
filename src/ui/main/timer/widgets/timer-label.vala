@@ -412,7 +412,7 @@ namespace Ft
          */
         private void update (int64 timestamp = Ft.Timestamp.UNDEFINED)
         {
-            if (this._timer.user_data != null) {
+            if (this._timer.user_data != null || this._timer.duration > 0) {
                 this.update_remaining_time (timestamp);
                 this.fade_in ();
             }

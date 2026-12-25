@@ -50,6 +50,11 @@
       <default>true</default>
       <summary>Pause Pomodoro when screen is locked</summary>
     </key>
+    <key name="reset-after-inactivity" type="b">
+      <default>false</default>
+      <summary>Reset after inactivity</summary>
+      <description>Reset the Pomodoro after a short break’s worth of inactivity and the session after a long one.</description>
+    </key>
     <key name="expiry-timeout" type="u">
       <default>3600</default>
       <range min="1" max="86400"/>

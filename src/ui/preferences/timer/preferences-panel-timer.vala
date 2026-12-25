@@ -34,6 +34,8 @@ namespace Ft
         private unowned Adw.SwitchRow confirm_starting_break_switchrow;
         [GtkChild]
         private unowned Adw.SwitchRow confirm_starting_pomodoro_switchrow;
+        [GtkChild]
+        private unowned Adw.SwitchRow reset_after_inactivity_switchrow;
 
         private GLib.Settings?  settings;
         private ulong           settings_changed_id = 0;
@@ -74,6 +76,10 @@ namespace Ft
                                  this.confirm_starting_pomodoro_switchrow,
                                  "active",
                                  GLib.SettingsBindFlags.DEFAULT);
+            this.settings.bind ("reset-after-inactivity",
+                                 this.reset_after_inactivity_switchrow,
+                                 "active",
+                                 GLib.SettingsBindFlags.DEFAULT);
 
             this.pomodoro_duration_adjustment.value_changed.connect (this.update_stats_labels);
             this.short_break_duration_adjustment.value_changed.connect (this.update_stats_labels);
@@ -84,6 +90,10 @@ namespace Ft
             this.idle_monitor = new Ft.IdleMonitor ();
             this.idle_monitor.bind_property ("enabled",
                                              this.confirm_starting_pomodoro_switchrow,
+                                             "visible",
+                                             GLib.BindingFlags.SYNC_CREATE);
+            this.idle_monitor.bind_property ("enabled",
+                                             this.reset_after_inactivity_switchrow,
                                              "visible",
                                              GLib.BindingFlags.SYNC_CREATE);
 
@@ -114,6 +124,13 @@ namespace Ft
             session_template.long_break_duration = Ft.Timestamp.from_seconds_uint (
                     (uint) Math.round (this.long_break_duration_adjustment.value));
             session_template.cycles = (uint) Math.round (this.cycles_adjustment.value);
+
+            var short_break = Ft.Timestamp.to_seconds_uint (session_template.short_break_duration);
+            var long_break = Ft.Timestamp.to_seconds_uint (session_template.get_duration (Ft.State.LONG_BREAK));
+            this.reset_after_inactivity_switchrow.subtitle = long_break <= short_break
+                    ? _("Reset the session after %s away").printf (Ft.format_time (long_break))
+                    : _("Reset the Pomodoro after %1$s away and the session after %2$s").printf (
+                            Ft.format_time (short_break), Ft.format_time (long_break));
 
             var total_duration = Ft.Timestamp.to_seconds_uint (session_template.calculate_total_duration ());
             var break_percentage = (uint) Math.round (session_template.calculate_break_percentage ());

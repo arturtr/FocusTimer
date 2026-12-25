@@ -14,6 +14,7 @@ namespace Tests
     public class SessionManagerTest : Tests.TestSuite
     {
         private Ft.Timer timer;
+        private Ft.DummyIdleMonitorProvider idle_provider;
 
         private Ft.SessionTemplate session_template = Ft.SessionTemplate () {
             pomodoro_duration = 25 * Ft.Interval.MINUTE,
@@ -87,6 +88,26 @@ namespace Tests
 
             this.add_test ("reset__empty_session", this.test_reset__empty_session);
             this.add_test ("reset", this.test_reset);
+            this.add_test ("idle_reset__return", this.test_idle_reset__return);
+            this.add_test ("idle_reset__manual_start", this.test_idle_reset__manual_start);
+            this.add_test ("idle_reset__manual_stop", this.test_idle_reset__manual_stop);
+            this.add_test ("idle_reset__confirm_pomodoro", this.test_idle_reset__confirm_pomodoro);
+            this.add_test ("idle_reset__pomodoro_then_session",
+                           this.test_idle_reset__pomodoro_then_session);
+            this.add_test ("idle_reset__break_started_while_away",
+                           this.test_idle_reset__break_started_while_away);
+            this.add_test ("idle_reset__last_cycle", this.test_idle_reset__last_cycle);
+            this.add_test ("idle_reset__after_long_break", this.test_idle_reset__after_long_break);
+            this.add_test ("idle_reset__waiting_for_activity",
+                           this.test_idle_reset__waiting_for_activity);
+            this.add_test ("idle_reset__paused", this.test_idle_reset__paused);
+            this.add_test ("idle_reset__manual_pause_lock", () => this.check_idle_lock (true));
+            this.add_test ("idle_reset__auto_pause_lock", () => this.check_idle_lock (false));
+            this.add_test ("idle_reset__awaiting_confirmation",
+                           this.test_idle_reset__awaiting_confirmation);
+            this.add_test ("idle_reset__session_first", this.test_idle_reset__session_first);
+            this.add_test ("idle_reset__settings", this.test_idle_reset__settings);
+            this.add_test ("idle_reset__uniform_breaks", this.test_idle_reset__uniform_breaks);
             this.add_test ("expire_session__waiting_for_activity",
                            this.test_expire_session__waiting_for_activity);
             this.add_test ("expire_session__after_timeout", this.test_expire_session__after_timeout);
@@ -103,7 +124,10 @@ namespace Tests
             this.timer = new Ft.Timer ();
             Ft.Timer.set_default (this.timer);
 
-            var settings = Ft.get_settings ();
+            // A manager awaiting a main-loop callback must not observe the next test's settings.
+            var settings = new GLib.Settings ("io.github.focustimerhq.FocusTimer");
+            settings.delay ();
+            Ft.set_settings (settings);
             settings.set_uint ("pomodoro-duration", 1500);
             settings.set_uint ("short-break-duration", 300);
             settings.set_uint ("long-break-duration", 900);
@@ -114,6 +138,10 @@ namespace Tests
 
         public override void teardown ()
         {
+            if (this.idle_provider != null) {
+                this.idle_provider.native_input_watches = false;
+                this.idle_provider = null;
+            }
             var settings = Ft.get_settings ();
             settings.revert ();
 
@@ -2207,6 +2235,350 @@ namespace Tests
             });
             assert_cmpuint (session_changed_emitted, GLib.CompareOperator.EQ, 1);
             assert_cmpuint (notify_expiry_time_emitted, GLib.CompareOperator.EQ, 1);
+        }
+
+        private Ft.SessionManager start_idle_session (bool enable_reset = true)
+        {
+            if (enable_reset) {
+                Ft.get_settings ().set_boolean ("reset-after-inactivity", true);
+            }
+
+            var monitor = new Ft.IdleMonitor ();
+            this.idle_provider = (Ft.DummyIdleMonitorProvider) monitor.provider;
+            this.idle_provider.native_input_watches = true;
+            var manager = new Ft.SessionManager.with_timer (this.timer);
+            this.timer.start ();
+            return manager;
+        }
+
+        private void advance_and_idle (int elapsed_minutes, int idle_minutes)
+        {
+            Ft.Timestamp.advance (elapsed_minutes * Ft.Interval.MINUTE);
+            this.idle_provider.simulate_idle (idle_minutes * Ft.Interval.MINUTE);
+        }
+
+        private void return_from_idle (Ft.SessionManager manager)
+        {
+            var session = manager.current_session;
+            var activity_time = Ft.Timestamp.advance (Ft.Interval.MINUTE);
+            assert_false (this.timer.is_started ());
+            assert_null (manager.current_time_block);
+            this.idle_provider.became_active ();
+            assert_true (this.timer.is_running ());
+            assert_true (manager.current_state == Ft.State.POMODORO);
+            assert_true (manager.current_session == session);
+            assert_true (manager.current_time_block.start_time == activity_time);
+            assert_true (this.timer.state.started_time == activity_time);
+            assert_true (this.timer.state.offset == 0);
+            assert_true (this.timer.duration == manager.scheduler.session_template.pomodoro_duration);
+        }
+
+        public void test_idle_reset__return ()
+        {
+            var manager = this.start_idle_session ();
+            var session = manager.current_session;
+            var interrupted = manager.current_time_block;
+            this.advance_and_idle (8, 5);
+            var end_time = interrupted.end_time;
+            this.return_from_idle (manager);
+            assert_true (manager.current_session == session);
+            assert_true (session.get_previous_time_block (manager.current_time_block) == interrupted);
+            assert_true (interrupted.get_status () == Ft.TimeBlockStatus.UNCOMPLETED);
+            assert_true (interrupted.end_time == end_time);
+        }
+
+        public void test_idle_reset__manual_start ()
+        {
+            var manager = this.start_idle_session ();
+            this.advance_and_idle (8, 5);
+            this.timer.start ();
+            assert_true (this.timer.is_running ());
+            var pomodoro = manager.current_time_block;
+            Ft.Timestamp.advance (Ft.Interval.MINUTE);
+            this.idle_provider.became_active ();
+            assert_true (manager.current_time_block == pomodoro);
+            assert_true (this.timer.state.started_time == pomodoro.start_time);
+        }
+
+        public void test_idle_reset__manual_stop ()
+        {
+            var manager = this.start_idle_session ();
+            this.advance_and_idle (8, 5);
+            this.timer.reset ();
+            this.advance_and_idle (10, 15);
+            this.idle_provider.became_active ();
+            assert_false (this.timer.is_started ());
+            assert_null (manager.current_time_block);
+        }
+
+        public void test_idle_reset__confirm_pomodoro ()
+        {
+            Ft.get_settings ().set_boolean ("confirm-starting-pomodoro", true);
+            var manager = this.start_idle_session ();
+            this.advance_and_idle (8, 5);
+            this.idle_provider.became_active ();
+            assert_false (this.timer.is_started ());
+            assert_null (manager.current_time_block);
+        }
+
+        public void test_idle_reset__pomodoro_then_session ()
+        {
+            var session_manager = this.start_idle_session ();
+            var session = session_manager.current_session;
+            var pomodoro = session_manager.current_time_block;
+
+            // A manual stop this late would normally award a completed pomodoro.
+            this.advance_and_idle (22, 5);
+            assert_false (this.timer.is_started ());
+            assert_true (this.timer.duration == this.session_template.pomodoro_duration);
+            assert_null (session_manager.current_time_block);
+            assert_true (session_manager.current_session == session);
+            assert_true (pomodoro.get_status () == Ft.TimeBlockStatus.UNCOMPLETED);
+            assert_cmpfloat_with_epsilon (pomodoro.get_weight (), 0.0, EPSILON);
+
+            // Both thresholds count from the same last input.
+            this.advance_and_idle (10, 15);
+            assert_true (session_manager.current_session != session);
+            assert_true (session_manager.current_session.is_scheduled ());
+            assert_true (session.get_last_time_block () == pomodoro);
+            assert_true (this.timer.duration == this.session_template.pomodoro_duration);
+            this.return_from_idle (session_manager);
+            assert_true (session_manager.current_time_block == session_manager.current_session.get_first_time_block ());
+        }
+
+        public void test_idle_reset__break_started_while_away ()
+        {
+            Ft.get_settings ().set_uint ("cycles", 3);
+            var session_manager = this.start_idle_session ();
+            var session = session_manager.current_session;
+            var first = session_manager.current_time_block;
+            this.finish_block (first);
+            this.finish_block (session_manager.current_time_block);
+            this.idle_provider.became_active ();
+
+            // Leave at minute 22 and reach the idle threshold two minutes into the break.
+            var second = session_manager.current_time_block;
+            this.finish_block (second);
+            assert_true (session_manager.current_state == Ft.State.SHORT_BREAK);
+            this.advance_and_idle (2, 5);
+            assert_true (session_manager.current_state == Ft.State.STOPPED);
+            assert_true (session_manager.current_session == session);
+            assert_true (first.get_status () == Ft.TimeBlockStatus.COMPLETED);
+            assert_true (second.get_status () == Ft.TimeBlockStatus.UNCOMPLETED);
+            assert_cmpfloat_with_epsilon (second.get_weight (), 0.0, EPSILON);
+
+            this.return_from_idle (session_manager);
+            this.finish_block (session_manager.current_time_block);
+            assert_true (session_manager.current_state == Ft.State.SHORT_BREAK);
+        }
+
+        private Ft.TimeBlock finish_last_pomodoro (Ft.SessionManager manager)
+        {
+            for (uint i = 1; i < manager.scheduler.session_template.cycles; i++) {
+                this.finish_block (manager.current_time_block);
+                assert_true (manager.current_state == Ft.State.SHORT_BREAK);
+                this.finish_block (manager.current_time_block);
+                this.idle_provider.became_active ();
+            }
+
+            var last = manager.current_time_block;
+            this.finish_block (last);
+            assert_true (manager.current_state == Ft.State.LONG_BREAK);
+            return last;
+        }
+
+        public void test_idle_reset__last_cycle ()
+        {
+            var session_manager = this.start_idle_session ();
+            var session = session_manager.current_session;
+            var fourth = this.finish_last_pomodoro (session_manager);
+            var long_break = session_manager.current_time_block;
+            this.advance_and_idle (2, 5);
+            assert_true (long_break.get_status () == Ft.TimeBlockStatus.UNCOMPLETED);
+            assert_true (fourth.get_status () == Ft.TimeBlockStatus.UNCOMPLETED);
+            assert_true (session_manager.current_state == Ft.State.STOPPED);
+            assert_true (session_manager.current_session == session);
+
+            this.advance_and_idle (10, 15);
+            assert_true (session_manager.current_session != session);
+            this.return_from_idle (session_manager);
+            this.finish_block (session_manager.current_time_block);
+            assert_true (session_manager.current_state == Ft.State.SHORT_BREAK);
+        }
+
+        public void test_idle_reset__after_long_break ()
+        {
+            var session_manager = this.start_idle_session ();
+            var fourth = this.finish_last_pomodoro (session_manager);
+
+            // A one-off duration change leaves the configured break durations intact.
+            this.timer.duration = 2 * Ft.Interval.MINUTE;
+            this.finish_block (session_manager.current_time_block);
+            assert_true (session_manager.current_state == Ft.State.POMODORO);
+            assert_false (this.timer.is_started ());
+
+            this.advance_and_idle (1, 5);
+            assert_true (session_manager.current_state == Ft.State.STOPPED);
+            this.return_from_idle (session_manager);
+            assert_true (fourth.get_status () == Ft.TimeBlockStatus.UNCOMPLETED);
+        }
+
+        public void test_idle_reset__waiting_for_activity ()
+        {
+            var session_manager = this.start_idle_session ();
+            var session = session_manager.current_session;
+            var pomodoro = session_manager.current_time_block;
+            this.finish_block (pomodoro);
+            var short_break = session_manager.current_time_block;
+
+            // The user stepped away after the break began.
+            this.finish_block (short_break);
+            this.advance_and_idle (1, 5);
+            assert_true (pomodoro.get_status () == Ft.TimeBlockStatus.COMPLETED);
+            assert_false (this.timer.is_started ());
+            assert_true (session_manager.current_state == Ft.State.POMODORO);
+
+            this.advance_and_idle (10, 15);
+            assert_true (session_manager.current_session != session);
+            assert_true (session.get_last_time_block () == short_break);
+            this.return_from_idle (session_manager);
+        }
+
+        public void test_idle_reset__paused ()
+        {
+            var session_manager = this.start_idle_session ();
+            var pomodoro = session_manager.current_time_block;
+            Ft.Timestamp.advance (22 * Ft.Interval.MINUTE);
+            this.timer.pause ();
+            this.advance_and_idle (5, 5);
+            this.idle_provider.became_active ();
+            assert_true (session_manager.current_state == Ft.State.STOPPED);
+            assert_false (this.timer.is_started ());
+            assert_true (pomodoro.get_status () == Ft.TimeBlockStatus.UNCOMPLETED);
+            assert_true (Ft.Timestamp.is_defined (pomodoro.get_last_gap ().end_time));
+        }
+
+        private class TestScreenSaver : Ft.DummyIdleMonitorProvider, Ft.ScreenSaverProvider
+        {
+            private bool locked = false;
+            public bool active { get { return this.locked; } }
+
+            public void set_locked (bool locked)
+            {
+                this.locked = locked;
+                this.notify_property ("active");
+            }
+        }
+
+        private void check_idle_lock (bool manual_pause)
+        {
+            var manager = this.start_idle_session ();
+            var screen = new Ft.ScreenSaver ();
+            var provider = screen.provider as TestScreenSaver;
+            if (provider == null) {
+                provider = new TestScreenSaver ();
+                screen.add_provider (provider);
+            }
+
+            Ft.Timestamp.advance (Ft.Interval.MINUTE);
+            if (manual_pause) {
+                this.timer.pause ();
+            }
+            provider.set_locked (true);
+            assert_true (manager.lockscreen_active);
+            assert_true (this.timer.is_paused ());
+            this.advance_and_idle (5, 5);
+            this.idle_provider.became_active ();
+            assert_false (this.timer.is_started ());
+            provider.set_locked (false);
+            assert_false (manager.lockscreen_active);
+            if (manual_pause) {
+                assert_false (this.timer.is_started ());
+            }
+            else {
+                assert_true (this.timer.is_running ());
+            }
+        }
+
+        public void test_idle_reset__awaiting_confirmation ()
+        {
+            Ft.get_settings ().set_boolean ("confirm-starting-break", true);
+            var session_manager = this.start_idle_session ();
+            var pomodoro = session_manager.current_time_block;
+            var finished = pomodoro.end_time;
+            this.finish_block (pomodoro);
+            assert_true (this.timer.is_finished ());
+
+            // The last input was after the countdown ended.
+            this.advance_and_idle (6, 5);
+            assert_true (session_manager.current_state == Ft.State.STOPPED);
+            assert_true (pomodoro.get_status () == Ft.TimeBlockStatus.COMPLETED);
+            assert_true (pomodoro.end_time == finished);
+        }
+
+        public void test_idle_reset__session_first ()
+        {
+            Ft.get_settings ().set_uint ("long-break-duration", 300);
+            var session_manager = this.start_idle_session ();
+            var session = session_manager.current_session;
+            var pomodoro = session_manager.current_time_block;
+            this.advance_and_idle (20, 5);
+            assert_true (session_manager.current_session != session);
+            assert_true (session_manager.current_session.is_scheduled ());
+            assert_true (pomodoro.get_status () == Ft.TimeBlockStatus.UNCOMPLETED);
+            assert_false (this.timer.is_started ());
+            assert_true (this.timer.duration == this.session_template.pomodoro_duration);
+        }
+
+        public void test_idle_reset__settings ()
+        {
+            var settings = Ft.get_settings ();
+            var session_manager = this.start_idle_session (false);
+            var pomodoro = session_manager.current_time_block;
+
+            this.advance_and_idle (15, 5);
+            this.idle_provider.simulate_idle (15 * Ft.Interval.MINUTE);
+            assert_true (session_manager.current_time_block == pomodoro);
+
+            settings.set_boolean ("reset-after-inactivity", true);
+            settings.set_boolean ("reset-after-inactivity", false);
+            this.idle_provider.simulate_idle (5 * Ft.Interval.MINUTE);
+            this.idle_provider.simulate_idle (15 * Ft.Interval.MINUTE);
+            assert_true (session_manager.current_time_block == pomodoro);
+
+            settings.set_boolean ("reset-after-inactivity", true);
+            settings.set_uint ("short-break-duration", 420);
+            settings.set_uint ("long-break-duration", 1200);
+            var session = session_manager.current_session;
+            this.advance_and_idle (5, 5);
+            assert_true (session_manager.current_time_block == pomodoro);
+            this.advance_and_idle (2, 7);
+            assert_true (session_manager.current_state == Ft.State.STOPPED);
+            assert_true (session_manager.current_session == session);
+
+            settings.set_uint ("pomodoro-duration", 1200);
+            assert_true (this.timer.duration == 20 * Ft.Interval.MINUTE);
+            this.advance_and_idle (8, 15);
+            assert_true (session_manager.current_session == session);
+            this.advance_and_idle (5, 20);
+            assert_true (session_manager.current_session != session);
+            settings.set_boolean ("reset-after-inactivity", false);
+            this.idle_provider.became_active ();
+            assert_false (this.timer.is_started ());
+        }
+
+        public void test_idle_reset__uniform_breaks ()
+        {
+            var settings = Ft.get_settings ();
+            var session_manager = this.start_idle_session ();
+            var session = session_manager.current_session;
+
+            settings.set_uint ("cycles", 1);
+            settings.set_uint ("short-break-duration", 180);
+            this.advance_and_idle (3, 3);
+            assert_true (session_manager.current_session != session);
+            assert_true (session_manager.current_session.is_scheduled ());
+            this.return_from_idle (session_manager);
         }
 
         private void finish_block (Ft.TimeBlock block)

@@ -108,6 +108,11 @@
                     <property name="title" translatable="yes">Confirm Starting a Pomodoro</property>
                   </object>
                 </child>
+                <child>
+                  <object class="AdwSwitchRow" id="reset_after_inactivity_switchrow">
+                    <property name="title" translatable="yes">Reset After Inactivity</property>
+                  </object>
+                </child>
               </object>
             </child>
           </object>

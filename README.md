@@ -10,6 +10,7 @@
 * Screen overlay during breaks
 * System tray icon
 * Keyboard shortcuts to control the timer
+* Optional inactivity resets based on your short and long break durations
 * Daily, weekly, and monthly statistics
 * Run custom commands on timer events, or script it via CLI and D-Bus
 * [GNOME Shell extension](https://github.com/focustimerhq/gnome-shell-extension-focus-timer) for deeper desktop integration
